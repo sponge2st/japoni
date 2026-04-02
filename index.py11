@@ -1,0 +1,678 @@
+from flask import Flask, redirect, url_for, request, jsonify
+import asyncio
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import pad
+from google.protobuf.json_format import MessageToJson
+import binascii
+import aiohttp
+import requests
+import json
+import like_pb2
+import like_count_pb2
+import uid_generator_pb2
+from google.protobuf.message import DecodeError
+import random
+import sqlite3
+from datetime import datetime, timedelta
+import secrets
+import threading
+import time
+import os
+from google.protobuf.descriptor_pb2 import DescriptorProto, FieldDescriptorProto
+from google.protobuf.descriptor import MakeDescriptor
+from google.protobuf.message_factory import GetMessageClass
+import urllib3
+from functools import lru_cache
+import logging
+from functools import wraps
+import my_pb2
+import output_pb2
+from colorama import Fore, Style, init
+import warnings
+from urllib3.exceptions import InsecureRequestWarning
+
+warnings.filterwarnings("ignore", category=InsecureRequestWarning)
+AES_KEY = b'Yg&tc%DEuh6%Zc^8'
+AES_IV = b'6oyZDr22E3ychjM%'
+
+init(autoreset=True)
+
+app = Flask(__name__)
+
+# إعداد تسجيل الأخطاء
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# Set to track processed accounts (UID:password combinations) to avoid duplicate entries in used_accounts
+processed_accounts = set()
+
+# Dictionary to store used accounts with their timestamps (for display purposes)
+used_accounts = {}
+
+# Function to clean up accounts older than 24 hours
+def cleanup_expired_accounts():
+    while True:
+        current_time = datetime.now()
+        # Create a list of keys to remove
+        keys_to_remove = []
+        for account_key, account_data in used_accounts.items():
+            added_time = account_data['timestamp']
+            if current_time - added_time > timedelta(hours=24):
+                keys_to_remove.append(account_key)
+        
+        # Remove expired accounts
+        for key in keys_to_remove:
+            used_accounts.pop(key, None)
+            processed_accounts.discard(key)
+        
+        # Sleep for 1 minute before the next check
+        time.sleep(60)
+
+# Start the cleanup thread
+threading.Thread(target=cleanup_expired_accounts, daemon=True).start()
+
+####    LIKE    PART    ####
+
+# قائمة ضخمة من وكيلات المستخدم المختلفة (User Agents)
+USER_AGENTS = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 EdgiOS/124.0.2478.50 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (iPad; CPU OS 17_4_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (Linux; Android 14; SM-S911B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.6367.82 Mobile Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:125.0) Gecko/20100101 Firefox/125.0",
+    "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:125.0) Gecko/20100101 Firefox/125.0",
+    "Opera/9.80 (Windows NT 6.0) Presto/2.12.388 Version/12.14",
+    "Mozilla/5.0 (Windows NT 10.0; Trident/7.0; rv:11.0) like Gecko",
+    "Mozilla/5.0 (Windows NT 6.1; WOW64; Trident/7.0; rv:11.0) like Gecko",
+    "Mozilla/5.0 (compatible; MSIE 10.0; Windows NT 6.1; Trident/6.0)",
+    "Mozilla/5.0 (Windows NT 6.1; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/60.0.3112.90 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/63.0.3239.132 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 5.1; rv:52.0) Gecko/20100101 Firefox/52.0",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Ubuntu Chromium/65.0.3325.181 Chrome/65.0.3325.181 Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 7.0; Moto G (5) Build/NPPS25.137-93-14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/64.0.3282.137 Mobile Safari/537.36",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 11_2_6 like Mac OS X) AppleWebKit/604.5.6 (KHTML, like Gecko) Version/11.0 Mobile/15D100 Safari/604.1",
+    "Mozilla/5.0 (iPad; CPU OS 11_2_6 like Mac OS X) AppleWebKit/604.5.6 (KHTML, like Gecko) Version/11.0 Mobile/15D100 Safari/604.1",
+    "Mozilla/5.0 (Linux; Android 8.0.0; Pixel 2 XL Build/OPD1.170816.004) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/67.0.3396.87 Mobile Safari/537.36",
+    "Mozilla/5.0 (BlackBerry; U; BlackBerry 9900; en) AppleWebKit/534.11+ (KHTML, like Gecko) Version/7.1.0.346 Mobile Safari/534.11+",
+    "Mozilla/5.0 (Windows Phone 10.0; Android 6.0.1; Microsoft; RM-1152) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/52.0.2743.116 Mobile Safari/537.36 Edge/15.15254",
+    "Mozilla/5.0 (Linux; Android 6.0.1; SAMSUNG SM-G570M Build/MMB29K) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/4.0 Chrome/44.0.2403.133 Mobile Safari/537.36",
+    "Mozilla/5.0 (PlayStation 4 5.55) AppleWebKit/601.2 (KHTML, like Gecko)",
+    "Mozilla/5.0 (Nintendo Switch; WifiWebAuthApplet) AppleWebKit/601.6 (KHTML, like Gecko) NF/4.0.0.5.9 NintendoBrowser/5.1.0.13341",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/64.0.3282.140 Safari/537.36 Edge/17.17134",
+    "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+    "Mozilla/5.0 (compatible; Bingbot/2.0; +http://www.bing.com/bingbot.htm)",
+    "Mozilla/5.0 (compatible; Yahoo! Slurp; http://help.yahoo.com/help/us/ysearch/slurp)",
+    "Mozilla/5.0 (X11; U; Linux i686; en-US; rv:1.9.0.4) Gecko/20100101 Firefox/4.0",
+    "Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10.6; en; rv:1.9.0.18) Gecko/2010021619 Camino/2.0.2 (like Firefox/3.0.18)",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/44.0.2403.157 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 6.1; WOW64; rv:40.0) Gecko/20100101 Firefox/40.1",
+    "Mozilla/5.0 (Windows NT 6.3; rv:36.0) Gecko/20100101 Firefox/36.0",
+    "Mozilla/5.0 (Windows NT 10.0; WOW64; Trident/7.0; rv:11.0) like Gecko",
+    "Mozilla/5.0 (Windows NT 6.1; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/47.0.2526.111 Safari/537.36",
+    "Mozilla/5.0 (X11; CrOS x86_64 8172.45.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/51.0.2704.64 Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 5.1.1; SM-G928X Build/LMY47X) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/47.0.2526.83 Mobile Safari/537.36",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 10_3_1 like Mac OS X) AppleWebKit/603.1.30 (KHTML, like Gecko) Version/10.0 Mobile/14E304 Safari/602.1",
+    "Mozilla/5.0 (iPad; CPU OS 8_4_1 like Mac OS X) AppleWebKit/600.1.4 (KHTML, like Gecko) Version/8.0 Mobile/12H321 Safari/600.1.4",
+    "Mozilla/5.0 (BB10; Touch) AppleWebKit/537.35+ (KHTML, like Gecko) Version/10.3.3.2205 Mobile Safari/537.35+",
+    "Mozilla/5.0 (Windows NT 6.1; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/66.0.3359.181 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 6.1; WOW64; rv:54.0) Gecko/20100101 Firefox/54.0",
+    "Mozilla/5.0 (Windows NT 6.3; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/60.0.3112.113 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_12_6) AppleWebKit/603.3.8 (KHTML, like Gecko) Version/10.1.2 Safari/603.3.8",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/69.0.3497.100 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/76.0.3809.100 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:69.0) Gecko/20100101 Firefox/69.0",
+    "Mozilla/5.0 (X11; Fedora; Linux x86_64; rv:60.0) Gecko/20100101 Firefox/60.0",
+    "Mozilla/5.0 (Linux; Android 9; Pixel 3 XL) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/76.0.3809.111 Mobile Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 10; SM-G960F) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/78.0.3904.96 Mobile Safari/537.36",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 13_2_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.0.3 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (iPad; CPU OS 12_4_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/12.1.2 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (Xbox One; ) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/52.0.2743.116 Safari/537.36 Edge/15.15063",
+    "Mozilla/5.0 (PlayStation 4 7.02) AppleWebKit/605.1.15 (KHTML, like Gecko)",
+    "Mozilla/5.0 (Nintendo Switch; WifiWebAuthApplet) AppleWebKit/601.6 (KHTML, like Gecko) NF/4.0.0.5.10 NintendoBrowser/5.1.0.13343",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/86.0.4240.198 Safari/537.36 Edg/86.0.622.69",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/14.0 Safari/605.1.15",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/87.0.4280.66 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/88.0.4324.150 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:85.0) Gecko/20100101 Firefox/85.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/14.0.3 Safari/605.1.15",
+    "Mozilla/5.0 (Linux; Android 11; Pixel 4 XL) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/89.0.4389.82 Mobile Safari/537.36",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 14_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/14.0.3 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (iPad; CPU OS 14_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/14.0 Mobile/15E148 Safari/604.1"
+]
+
+# نظام متقدم لتناوب وكيل المستخدم
+class UserAgentRotator:
+    def __init__(self, agents):
+        self.agents = agents
+        self.counter = 0
+        self.lock = threading.Lock()
+        # بدء العداد من موضع عشوائي
+        self.current_index = random.randint(0, len(agents) - 1)
+    
+    def get_next(self):
+        with self.lock:
+            # زيادة العداد
+            self.counter += 1
+            
+            # تغيير الوكيل كل طلبين
+            if self.counter % 2 == 0:
+                # الانتقال إلى الوكيل التالي مع تدوير القائمة
+                self.current_index = (self.current_index + 1) % len(self.agents)
+            
+            return self.agents[self.current_index]
+
+# إنشاء مثيل للمناوب
+agent_rotator = UserAgentRotator(USER_AGENTS)
+
+def load_tokens(server_name):
+    try:
+        if server_name == "Pajeet":
+            with open("token_ind.json", "r") as f:
+                tokens = json.load(f)
+        else:
+            with open("token_bd.json", "r") as f:
+                tokens = json.load(f)
+        return tokens
+    except Exception as e:
+        app.logger.error(f"خطأ في تحميل التوكنات: {e}")
+        return None
+
+def encrypt_message(plaintext):
+    try:
+        key = b'Yg&tc%DEuh6%Zc^8'
+        iv = b'6oyZDr22E3ychjM%'
+        cipher = AES.new(key, AES.MODE_CBC, iv)
+        padded_message = pad(plaintext, AES.block_size)
+        encrypted_message = cipher.encrypt(padded_message)
+        return binascii.hexlify(encrypted_message).decode('utf-8')
+    except Exception as e:
+        app.logger.error(f"خطأ في تشفير الرسالة: {e}")
+        return None
+
+def create_protobuf_message(user_id, region):
+    try:
+        message = like_pb2.like()
+        message.uid = int(user_id)
+        message.region = region
+        return message.SerializeToString()
+    except Exception as e:
+        app.logger.error(f"خطأ في إنشاء رسالة Protobuf: {e}")
+        return None
+
+async def send_request(encrypted_uid, token, url):
+    try:
+        edata = bytes.fromhex(encrypted_uid)
+        headers = {
+            'User-Agent': agent_rotator.get_next(),  # استخدام نظام تناوب الوكيل
+            'Connection': "Keep-Alive",
+            'Accept-Encoding': "gzip",
+            'Authorization': f"Bearer {token}",
+            'Content-Type': "application/x-www-form-urlencoded",
+            'Expect': "100-continue",
+            'X-Unity-Version': "2018.4.11f1",
+            'X-GA': "v1 1",
+            'ReleaseVersion': "OB51"
+        }
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, data=edata, headers=headers) as response:
+                if response.status != 200:
+                    app.logger.error(f"فشل الطلب بكود الحالة: {response.status}")
+                    return response.status
+                return await response.text()
+    except Exception as e:
+        app.logger.error(f"استثناء في send_request: {e}")
+        return None
+
+token_tracker = {}
+
+async def send_multiple_requests(uid, server_name, url):
+    global token_tracker
+    try:
+        region = server_name
+        protobuf_message = create_protobuf_message(uid, region)
+        if protobuf_message is None:
+            app.logger.error("فشل إنشاء رسالة Protobuf.")
+            return None
+
+        encrypted_uid = encrypt_message(protobuf_message)
+        if encrypted_uid is None:
+            app.logger.error("فشل التشفير.")
+            return None
+
+        tokens = load_tokens(server_name)
+        if tokens is None or len(tokens) < 125:
+            app.logger.error("عدد التوكنات غير كافٍ.")
+            return None
+
+        total_tokens = len(tokens)
+        batch_size = 125
+        if server_name not in token_tracker:
+            token_tracker[server_name] = 0
+
+        start_idx = token_tracker[server_name]
+        end_idx = start_idx + batch_size
+        if end_idx > total_tokens:
+            selected_tokens = tokens[start_idx:] + tokens[:end_idx % total_tokens]
+            token_tracker[server_name] = end_idx % total_tokens
+        else:
+            selected_tokens = tokens[start_idx:end_idx]
+            token_tracker[server_name] = end_idx
+        tasks = [send_request(encrypted_uid, token["token"], url) for token in selected_tokens]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        return results
+    except Exception as e:
+        app.logger.error(f"استثناء في send_multiple_requests: {e}")
+        return None
+
+def create_protobuf(uid):
+    try:
+        message = uid_generator_pb2.uid_generator()
+        message.saturn_ = int(uid)
+        message.garena = 1
+        return message.SerializeToString()
+    except Exception as e:
+        app.logger.error(f"خطأ في إنشاء Protobuf للـ UID: {e}")
+        return None
+
+def enc(uid):
+    protobuf_data = create_protobuf(uid)
+    if protobuf_data is None:
+        return None
+    encrypted_uid = encrypt_message(protobuf_data)
+    return encrypted_uid
+
+def make_request(encrypt, server_name, token):
+    try:
+        url = "https://clientbp.ggblueshark.com/GetPlayerPersonalShow"
+        edata = bytes.fromhex(encrypt)
+        headers = {
+            'User-Agent': agent_rotator.get_next(),  # استخدام نظام تناوب الوكيل
+            'Connection': "Keep-Alive",
+            'Accept-Encoding': "gzip",
+            'Authorization': f"Bearer {token}",
+            'Content-Type': "application/x-www-form-urlencoded",
+            'Expect': "100-continue",
+            'X-Unity-Version': "2018.4.11f1",
+            'X-GA': "v1 1",
+            'ReleaseVersion': "OB51"
+        }
+        response = requests.post(url, data=edata, headers=headers, verify=False)
+        hex_data = response.content.hex()
+        binary = bytes.fromhex(hex_data)
+        decode = decode_protobuf(binary)
+        if decode is None:
+            app.logger.error("فشل فك ترميز Protobuf.")
+        return decode
+    except Exception as e:
+        app.logger.error(f"خطأ في make_request: {e}")
+        return None
+
+def decode_protobuf(binary):
+    try:
+        items = like_count_pb2.Info()
+        items.ParseFromString(binary)
+        return items
+    except DecodeError as e:
+        app.logger.error(f"خطأ في فك ترميز بيانات Protobuf: {e}")
+        return None
+    except Exception as e:
+        app.logger.error(f"خطأ غير متوقع أثناء فك ترميز Protobuf: {e}")
+        return None
+
+@app.route('/getlikes', methods=['GET'])
+def handle_requests():
+    uid = request.args.get("uid")
+    server_name = "bd"
+    
+    if not uid:
+        return jsonify({"error": "يوم آخر في البحث عن UID..."}), 400
+
+    try:
+        def process_request():
+            tokens = load_tokens(server_name)
+            if tokens is None:
+                raise Exception("فشل تحميل التوكنات.")
+            token = tokens[0]['token']
+            encrypted_uid = enc(uid)
+            if encrypted_uid is None:
+                raise Exception("فشل تشفير الـ UID.")
+            before = make_request(encrypted_uid, server_name, token)
+            if before is None:
+                raise Exception("مم؟ هل ده UID صالح من منطقة صالحة؟ تواصل مع مالك الـ API: community-ffbd.vercel.app/owner")
+            try:
+                jsone = MessageToJson(before)
+            except Exception as e:
+                raise Exception(f"خطأ في تحويل Protobuf 'before' إلى JSON: {e}")
+            data_before = json.loads(jsone)
+            before_like = data_before.get('AccountInfo', {}).get('Likes', 0)
+            try:
+                before_like = int(before_like)
+            except Exception:
+                before_like = 0
+            app.logger.info(f"اللايكات قبل الأمر: {before_like}")
+            if server_name == "IND":
+                url = "https://client.ind.freefiremobile.com/LikeProfile"
+            elif server_name in {"BR", "US", "SAC", "NA"}:
+                url = "https://client.us.freefiremobile.com/LikeProfile"
+            else:
+                url = "https://clientbp.ggblueshark.com/LikeProfile"
+            asyncio.run(send_multiple_requests(uid, server_name, url))
+
+            after = make_request(encrypted_uid, server_name, token)
+            if after is None:
+                raise Exception("تم إرسال اللايك بنجاح لكن في مشكلة أثناء جلب البيانات. شكرًا لاستخدامك الـ API.")
+            try:
+                jsone_after = MessageToJson(after)
+            except Exception as e:
+                raise Exception(f"خطأ في تحويل Protobuf 'after' إلى JSON: {e}")
+            data_after = json.loads(jsone_after)
+            after_like = int(data_after.get('AccountInfo', {}).get('Likes', 0))
+            player_uid = int(data_after.get('AccountInfo', {}).get('UID', 0))
+            player_name = str(data_after.get('AccountInfo', {}).get('PlayerNickname', ''))
+            like_given = after_like - before_like
+            status = 1 if like_given != 0 else 2
+            result = {
+                "LikesGivenByAPI": like_given,
+                "LikesafterCommand": after_like,
+                "LikesbeforeCommand": before_like,
+                "PlayerNickname": player_name,
+                "UID": player_uid,
+                "status": status
+            }
+            return result
+
+        result = process_request()
+        return jsonify(result)
+    except Exception as e:
+        app.logger.error(f"خطأ في معالجة الطلب: {e}")
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/account_details', methods=['GET'])
+def get_account_details():
+    try:
+        uid = request.args.get('uid')
+        api_key = request.args.get('api_key')
+
+        if not uid or not api_key:
+            return jsonify({"error": "UID أو مفتاح API مفقود"}), 400
+
+        VALID_API_KEYS = os.environ.get('API_KEYS', '').split(',')
+        if api_key not in VALID_API_KEYS:
+            return jsonify({"error": "مفتاح API غير صالح"}), 401
+
+        server_name = "bd"
+        tokens = load_tokens(server_name)
+        if tokens is None:
+            return jsonify({"error": "فشل تحميل التوكنات"}), 500
+
+        encrypted_uid = enc(uid)
+        if encrypted_uid is None:
+            return jsonify({"error": "فشل تشفير الـ UID"}), 500
+
+        token = tokens[0]['token']
+        account_info = make_request(encrypted_uid, server_name, token)
+        if account_info is None:
+            return jsonify({"error": "فشل جلب تفاصيل الحساب"}), 500
+
+        try:
+            json_data = MessageToJson(account_info)
+            account_data = json.loads(json_data)
+        except Exception as e:
+            return jsonify({"error": f"خطأ في معالجة بيانات الحساب: {str(e)}"}), 500
+
+        response = {
+            "status": "نجاح",
+            "uid": uid,
+            "player_nickname": account_data.get('AccountInfo', {}).get('PlayerNickname', ''),
+            "likes": int(account_data.get('AccountInfo', {}).get('Likes', 0)),
+            "region": server_name,
+            "timestamp": datetime.now().isoformat()
+        }
+        return jsonify(response), 200
+    except Exception as e:
+        app.logger.error(f"خطأ في get_account_details: {e}")
+        return jsonify({"error": f"خطأ داخلي في الخادم: {str(e)}"}), 500
+
+####    OTHER PARTS    ####
+
+@app.route('/')
+def home():
+    return redirect('https://t.me/likefreefier')
+
+@app.route('/owner')
+def about():
+    return redirect('https://linktr.ee/samiul1only')
+
+@app.route('/contact')
+def contact():
+    return redirect('https://t.me/samiul1only')
+
+#### JWT GEN ####
+
+def get_token(password, uid, retries=3, delay=1):
+    url = "https://ffmconnect.live.gop.garenanow.com/oauth/guest/token/grant"
+    headers = {
+        "Host": "100067.connect.garena.com",
+        "User-Agent": agent_rotator.get_next(),  # استخدام نظام تناوب الوكيل
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept-Encoding": "gzip, deflate, br",
+        "Connection": "close"
+    }
+    data = {
+        "uid": uid,
+        "password": password,
+        "response_type": "token",
+        "client_type": "2",
+        "client_secret": "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3",
+        "client_id": "100067"
+    }
+    for attempt in range(retries):
+        try:
+            response = requests.post(url, headers=headers, data=data, timeout=10)
+            if response.status_code != 200:
+                logger.error(f"فشل طلب get_token بكود الحالة: {response.status_code}, محاولة {attempt+1}/{retries}")
+                if attempt < retries - 1:
+                    time.sleep(delay)
+                continue
+            return response.json()
+        except requests.RequestException as e:
+            logger.error(f"خطأ في جلب التوكن (محاولة {attempt+1}/{retries}): {str(e)}")
+            if attempt < retries - 1:
+                time.sleep(delay)
+            continue
+    return None
+
+def encrypt_message_jwt(key, iv, plaintext):
+    try:
+        cipher = AES.new(key, AES.MODE_CBC, iv)
+        padded_message = pad(plaintext, AES.block_size)
+        encrypted_message = cipher.encrypt(padded_message)
+        return encrypted_message
+    except Exception as e:
+        app.logger.error(f"خطأ في encrypt_message_jwt: {e}")
+        return None
+
+def parse_response(response_content):
+    try:
+        response_dict = {}
+        lines = response_content.split("\n")
+        for line in lines:
+            if ":" in line:
+                key, value = line.split(":", 1)
+                response_dict[key.strip()] = value.strip().strip('"')
+        return response_dict
+    except Exception as e:
+        app.logger.error(f"خطأ في تحليل الرد: {e}")
+        return {}
+
+def process_token(uid, password):
+    try:
+        # الخطوة الأولى: جلب open_id و access_token
+        token_data = get_token(password, uid)
+        if not token_data or 'open_id' not in token_data or 'access_token' not in token_data:
+            return {"error": "UID أو كلمة سر غير صالحة"}
+
+        # إنشاء بيانات Protobuf
+        game_data = my_pb2.GameData()
+        game_data.timestamp = "2024-12-05 18:15:32"
+        game_data.game_name = "free fire"
+        game_data.game_version = 1
+        game_data.version_code = "1.108.3"
+        game_data.os_info = "Android OS 9 / API-28 (PI/rel.cjw.20220518.114133)"
+        game_data.device_type = "Handheld"
+        game_data.network_provider = "Verizon Wireless"
+        game_data.connection_type = "WIFI"
+        game_data.screen_width = 1280
+        game_data.screen_height = 960
+        game_data.dpi = "240"
+        game_data.cpu_info = "ARMv7 VFPv3 NEON VMH | 2400 | 4"
+        game_data.total_ram = 5951
+        game_data.gpu_name = "Adreno (TM) 640"
+        game_data.gpu_version = "OpenGL ES 3.0"
+        game_data.user_id = "Google|74b585a9-0268-4ad3-8f36-ef41d2e53610"
+        game_data.ip_address = "172.190.111.97"
+        game_data.language = "en"
+        game_data.open_id = token_data['open_id']
+        game_data.access_token = token_data['access_token']
+        game_data.platform_type = 4
+        game_data.device_form_factor = "Handheld"
+        game_data.device_model = "Asus ASUS_I005DA"
+        game_data.field_60 = 32968
+        game_data.field_61 = 29815
+        game_data.field_62 = 2479
+        game_data.field_63 = 914
+        game_data.field_64 = 31213
+        game_data.field_65 = 32968
+        game_data.field_66 = 31213
+        game_data.field_67 = 32968
+        game_data.field_70 = 4
+        game_data.field_73 = 2
+        game_data.library_path = "/data/app/com.dts.freefireth-QPvBnTUhYWE-7DMZSOGdmA==/lib/arm"
+        game_data.field_76 = 1
+        game_data.apk_info = "5b892aaabd688e571f688053118a162b|/data/app/com.dts.freefireth-QPvBnTUhYWE-7DMZSOGdmA==/base.apk"
+        game_data.field_78 = 6
+        game_data.field_79 = 1
+        game_data.os_architecture = "32"
+        game_data.build_number = "2019117877"
+        game_data.field_85 = 1
+        game_data.graphics_backend = "OpenGLES2"
+        game_data.max_texture_units = 16383
+        game_data.rendering_api = 4
+        game_data.encoded_field_89 = "\u0017T\u0011\u0017\u0002\b\u000eUMQ\bEZ\u0003@ZK;Z\u0002\u000eV\ri[QVi\u0003\ro\t\u0007e"
+        game_data.field_92 = 9204
+        game_data.marketplace = "3rd_party"
+        game_data.encryption_key = "KqsHT2B4It60T/65PGR5PXwFxQkVjGNi+IMCK3CFBCBfrNpSUA1dZnjaT3HcYchlIFFL1ZJOg0cnulKCPGD3C3h1eFQ="
+        game_data.total_storage = 111107
+        game_data.field_97 = 1
+        game_data.field_98 = 1
+        game_data.field_99 = "4"
+        game_data.field_100 = "4"
+
+        serialized_data = game_data.SerializeToString()
+        encrypted_data = encrypt_message_jwt(AES_KEY, AES_IV, serialized_data)
+        if encrypted_data is None:
+            return {"error": "فشل التشفير"}
+
+        hex_encrypted_data = binascii.hexlify(encrypted_data).decode('utf-8')
+        url = "https://loginbp.ggblueshark.com/MajorLogin"
+        headers = {
+            'User-Agent': agent_rotator.get_next(),  # استخدام نظام تناوب الوكيل
+            'Connection': "Keep-Alive",
+            'Accept-Encoding': "gzip",
+            'Content-Type': "application/octet-stream",
+            'Expect': "100-continue",
+            'X-Unity-Version': "2018.4.11f1",
+            'X-GA': "v1 1",
+            'ReleaseVersion': "OB51"
+        }
+        edata = bytes.fromhex(hex_encrypted_data)
+
+        # الخطوة الثانية: طلب التوكن النهائي مع إعادة المحاولة
+        for attempt in range(3):  # 3 محاولات
+            try:
+                response = requests.post(url, data=edata, headers=headers, verify=False, timeout=10)
+                if response.status_code == 200:
+                    example_msg = output_pb2.Garena_420()
+                    try:
+                        example_msg.ParseFromString(response.content)
+                        response_dict = parse_response(str(example_msg))
+                        return {"token": response_dict.get("token", "N/A")}
+                    except Exception as e:
+                        return {"error": f"فشل فك ترميز الرد: {e}"}
+                else:
+                    logger.error(f"فشل جلب التوكن النهائي بكود الحالة: {response.status_code}, محاولة {attempt+1}/3")
+                    if attempt < 2:
+                        time.sleep(1)  # تأخير 1 ثانية قبل المحاولة التالية
+                    continue
+            except requests.RequestException as e:
+                logger.error(f"خطأ في جلب التوكن النهائي (محاولة {attempt+1}/3): {str(e)}")
+                if attempt < 2:
+                    time.sleep(1)
+                continue
+        return {"error": f"فشل جلب التوكن النهائي بعد 3 محاولات"}
+    except Exception as e:
+        logger.error(f"خطأ عام في process_token: {str(e)}")
+        return {"error": f"حدث خطأ غير متوقع: {str(e)}"}
+
+@app.route('/GeneRate-Jwt', methods=['GET'])
+def get_responses():
+    try:
+        uid = request.args.get('Uid')
+        password = request.args.get('Pw')
+
+        if not uid or not password:
+            return "اكتب UID وكلمة السر من ملف guest100067.dat. الاستخدام: /GeneRate-Jwt?Uid=&Pw=", 400, {'Content-Type': 'text/plain; charset=utf-8'}
+
+        # تأخير صغير لتقليل الضغط على الخادم
+        time.sleep(0.5)  # تأخير 0.5 ثانية بين كل طلب
+
+        response = process_token(uid, password)
+
+        # تحقق إذا كان الحساب صالح ولم يُضف إلى السجل بعد
+        account_key = f"{uid}:{password}"
+        if 'token' in response and response['token'] != "N/A":
+            # إضافة الحساب للسجل مرة واحدة فقط
+            if account_key not in processed_accounts:
+                processed_accounts.add(account_key)
+                used_accounts[account_key] = {
+                    "uid": uid,
+                    "password": password,
+                    "timestamp": datetime.now()
+                }
+
+            # إرجاع التوكن كنص خام
+            return response['token'], 200, {'Content-Type': 'text/plain; charset=utf-8'}
+
+        # إذا كان في خطأ، إرجاع رسالة الخطأ كنص خام
+        return response.get('error', 'خطأ غير معروف'), 400, {'Content-Type': 'text/plain; charset=utf-8'}
+
+    except Exception as e:
+        app.logger.error(f"خطأ في get_responses: {e}")
+        return f"خطأ داخلي في الخادم: {str(e)}", 500, {'Content-Type': 'text/plain; charset=utf-8'}
+
+@app.route('/used-accounts', methods=['GET'])
+def get_used_accounts():
+    try:
+        api_key = request.args.get('api_key')
+        if not api_key:
+            return jsonify({"error": "مفتاح API مفقود"}), 400
+
+        # مفتاح API المعقد المخزن في متغير البيئة
+        VALID_USED_ACCOUNTS_API_KEY = os.environ.get('USED_ACCOUNTS_API_KEY', 'x7f9k3mPqWvT2jL5nYhR8tG4zB1cX6wQeA2dF3vJ8mK9pL4rT5yU0iO2sD7')
+        if api_key != VALID_USED_ACCOUNTS_API_KEY:
+            return jsonify({"error": "مفتاح API غير صالح"}), 401
+
+        # إرجاع الحسابات بدون الطابع الزمني
+        accounts_list = [{"uid": data["uid"], "password": data["password"]} for data in used_accounts.values()]
+        return jsonify(accounts_list), 200
+    except Exception as e:
+        app.logger.error(f"خطأ في get_used_accounts: {e}")
+        return jsonify({"error": f"خطأ داخلي في الخادم: {str(e)}"}), 500
+
+if __name__ == '__main__':
+    # host='0.0.0.0' هو السر لجعله يعمل أونلاين ويستقبل الاتصالات
+    # port=5003 هو منفذ جديد ومختلف عن مشاريعك الأخرى
+    app.run(host='0.0.0.0', port=5003, debug=False)
